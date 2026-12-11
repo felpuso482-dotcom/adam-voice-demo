@@ -34,7 +34,6 @@ from starlette.middleware.cors import CORSMiddleware
 try:
     from backend.clerk_auth import clerk_router, require_user
     from backend import storage, files_util, web_tools, browser_agent, code_agent, desktop_agent
-    from backend.neural import engine as neural
 except ModuleNotFoundError:
     from clerk_auth import clerk_router, require_user
     import storage
@@ -43,7 +42,6 @@ except ModuleNotFoundError:
     import browser_agent
     import code_agent
     import desktop_agent
-    from neural import engine as neural
 
 mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
@@ -69,7 +67,6 @@ INDEXES: dict = {
     "kb_docs": [IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)], name="user_created")],
     "widgets": [IndexModel([("public_key", ASCENDING)], name="public_key", unique=True),
                 IndexModel([("user_id", ASCENDING)], name="user")],
-    "neural_corpus": [IndexModel([("created_at", DESCENDING)], name="created")],
 }
 
 
@@ -422,16 +419,6 @@ async def run_pro(user_id, system, history, text, images, tools=None):
         yield {"type": "delta", "content": "\n\n"}
 
 
-async def run_neural(history, text):
-    ctx = "".join(f"{'Usuário' if m['role'] == 'user' else 'Adam'}: {m['content'][:300]}\n" for m in history[-4:])
-    prompt = f"{ctx}Usuário: {text[:500]}\nAdam:"
-    out = await asyncio.to_thread(neural.generate, prompt, 320, 0.7, "\nUsuário:")
-    out = out.strip() or "(A rede neural ainda está aprendendo. Treine mais épocas no Laboratório Neural.)"
-    for i in range(0, len(out), 4):
-        yield {"type": "delta", "content": out[i:i + 4]}
-        await asyncio.sleep(0.01)
-
-
 async def run_local(user_id, system, history, text):
     st = await db.settings.find_one({"user_id": user_id}, {"_id": 0}) or {}
     url = (st.get("ollama_url") or "").rstrip("/")
@@ -479,10 +466,7 @@ async def compact_history(conv: dict, past: list) -> str:
 
 async def learn(user_id: str, text: str, source: str):
     """Feeds the AdamNano continuous-learning corpus (only user-owned or open-model data)."""
-    st = await db.settings.find_one({"user_id": user_id}, {"_id": 0, "neural_learning": 1}) or {}
-    if st.get("neural_learning", True) and text.strip():
-        await db.neural_corpus.insert_one({"id": str(uuid.uuid4()), "user_id": user_id, "text": text[:20000],
-                                           "source": source, "created_at": now()})
+    return None
 
 
 async def kb_search(user_id: str, query: str, limit: int = 4) -> list:
@@ -546,9 +530,7 @@ async def chat_turn(user_id: str, body: ChatIn, mode: str = "app", system_overri
     parts, files, links = [], [], []
     links += [{"url": "", "title": n, "kind": "kb"} for n in dict.fromkeys(h["name"] for h in hits)]
     try:
-        if body.engine == "neural":
-            gen = run_neural(history, body.message)
-        elif body.engine == "local":
+        if body.engine == "local":
             gen = run_local(user_id, system, history, model_text)
         else:
             gen = run_pro(user_id, system, history, model_text, images, WIDGET_TOOLS if mode == "widget" else TOOLS)
@@ -878,70 +860,6 @@ async def v1_chat(body: V1ChatIn, key: dict = Depends(require_api_key)):
 @api.get("/v1/files/{fid}")
 async def v1_file(fid: str, key: dict = Depends(require_api_key)):
     return await download_file(fid, key)
-
-
-# ---------- Routes: neural lab ----------
-CORPUS_BASE = (ROOT_DIR / "neural_corpus.txt").read_text(encoding="utf-8")
-NEURAL_ID = "adam-nano-v1"
-
-
-async def corpus_text() -> str:
-    extra = await db.neural_corpus.find({}, {"_id": 0, "text": 1}).sort("created_at", -1).to_list(3000)
-    return CORPUS_BASE + "\n" + "\n".join(e["text"] for e in reversed(extra))
-
-
-async def autolearn_loop():
-    """Continuous background learning: retrains AdamNano whenever new corpus data arrives."""
-    while True:
-        await asyncio.sleep(int(os.environ.get("ADAM_AUTOLEARN_SECONDS", "300")))
-        try:
-            total = await db.neural_corpus.count_documents({})
-            doc = await db.neural_models.find_one({"id": NEURAL_ID}, {"_id": 0, "corpus_seen": 1}) or {}
-            if total - doc.get("corpus_seen", 0) >= 1 and not neural.state["training"]:
-                neural.state["training"] = True
-                await train_and_save(150)
-                await db.neural_models.update_one({"id": NEURAL_ID}, {"$set": {"corpus_seen": total, "last_autolearn": now()}})
-                logger.info("AdamNano aprendeu com %s novos exemplos", total - doc.get("corpus_seen", 0))
-        except Exception as e:
-            neural.state["training"] = False
-            logger.error("autolearn failed: %s", e)
-
-
-async def train_and_save(steps: int):
-    text = await corpus_text()
-    await asyncio.to_thread(neural.train, text, steps)
-    blob = await asyncio.to_thread(neural.export)
-    await db.neural_models.update_one({"id": NEURAL_ID}, {"$set": {"state": Binary(blob), "step": neural.state["step"],
-                                                                     "losses": neural.state["losses"][-2000:], "updated_at": now()}}, upsert=True)
-
-
-@api.get("/neural/status")
-async def neural_status(user: dict = Depends(require_user)):
-    extra = await db.neural_corpus.count_documents({})
-    meta = await db.neural_models.find_one({"id": NEURAL_ID}, {"_id": 0, "last_autolearn": 1, "corpus_seen": 1}) or {}
-    return {**neural.info(), "corpus_chars": len(await corpus_text()), "corpus_contributions": extra,
-            "last_autolearn": meta.get("last_autolearn"), "pending_examples": max(0, extra - meta.get("corpus_seen", 0))}
-
-
-@api.post("/neural/train")
-async def neural_train(body: TrainIn, user: dict = Depends(require_user)):
-    if neural.state["training"]:
-        raise HTTPException(409, "Treinamento já em andamento")
-    neural.state["training"] = True
-    app.state.train_task = asyncio.create_task(train_and_save(body.steps))
-    return {"ok": True, "steps": body.steps}
-
-
-@api.post("/neural/generate")
-async def neural_generate(body: GenerateIn, user: dict = Depends(require_user)):
-    text = await asyncio.to_thread(neural.generate, body.prompt, body.max_tokens, body.temperature)
-    return {"prompt": body.prompt, "completion": text}
-
-
-@api.post("/neural/corpus")
-async def neural_corpus_add(body: CorpusIn, user: dict = Depends(require_user)):
-    await db.neural_corpus.insert_one({"id": str(uuid.uuid4()), "user_id": user["user_id"], "text": body.text, "source": "manual", "created_at": now()})
-    return {"ok": True, "chars": len(body.text)}
 
 
 # ---------- Routes: knowledge base (RAG) ----------
@@ -1783,14 +1701,6 @@ async def startup():
         await asyncio.to_thread(storage.init_storage)
     except Exception as e:
         logger.error("Storage init failed: %s", e)
-    doc = await db.neural_models.find_one({"id": NEURAL_ID})
-    if doc:
-        try:
-            neural.load(bytes(doc["state"]), doc.get("step", 0), doc.get("losses", []))
-            logger.info("AdamNano carregado (step %s)", doc.get("step"))
-        except Exception as e:
-            logger.error("Falha ao carregar AdamNano: %s", e)
-    app.state.autolearn_task = asyncio.create_task(autolearn_loop())
 
 
 @app.on_event("shutdown")
